@@ -2,66 +2,51 @@ package com.archivpn.app
 
 import android.app.ActivityManager
 import android.app.Application
+import android.app.ApplicationExitInfo
 import android.os.Build
-import com.archivpn.app.data.AppInstance
-import com.archivpn.app.data.AppLog
-import com.archivpn.app.data.Stats
+import com.archivpn.app.vpn.DiagLog
+import com.archivpn.app.vpn.VpnController
 
 class ArchivpnApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        AppLog.init(this)
+        DiagLog.init(this)
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
-            AppLog.add("CRASH (" + t.name + "): " + android.util.Log.getStackTraceString(e).take(1800))
+            DiagLog.add("CRASH ${t.name}: ${android.util.Log.getStackTraceString(e)}")
             prev?.uncaughtException(t, e)
         }
-        AppInstance.init(this)
-        Stats.init(this)
-        logLastExitIfCrash()
-        AppLog.add("ARCHIVPN demarre [build-2026-12-14-03] (Android API " + Build.VERSION.SDK_INT + ")")
+        VpnController.init(this)
+        logPreviousExits()
     }
 
-    /**
-     * Capture les arrets de process precedents (crashs natifs inclus, ex: libhev-socks5-tunnel.so)
-     * invisibles au handler Kotlin/Java ci-dessus. Aucun filtre par type de raison : tout est
-     * logge brut pour diagnostic, meme si le code "reason" ne correspond pas a un crash classique.
-     */
-    private fun logLastExitIfCrash() {
-        if (Build.VERSION.SDK_INT < 30) {
-            AppLog.add("Diagnostic crash natif indisponible (Android < 11)")
-            return
+    /** Android 11+ : motif réel des sorties anormales précédentes (crash natif, ANR, signal…). */
+    private fun logPreviousExits() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val am = getSystemService(ActivityManager::class.java)
+        val last = getSharedPreferences("diag", MODE_PRIVATE)
+        val seen = last.getLong("last_exit_ts", 0)
+        val list = runCatching { am.getHistoricalProcessExitReasons(packageName, 0, 5) }.getOrDefault(emptyList())
+        for (r in list.filter { it.timestamp > seen }.sortedBy { it.timestamp }) {
+            val trace = runCatching { r.traceInputStream?.bufferedReader()?.use { it.readText().take(1200) } }.getOrNull()
+            DiagLog.add(
+                "SORTIE ${reasonName(r.reason)} status=${r.status} importance=${r.importance} " +
+                    "desc=${r.description} ts=${r.timestamp}" + (trace?.let { " trace=$it" } ?: "")
+            )
         }
-        try {
-            val am = getSystemService(ActivityManager::class.java)
-            val prefs = getSharedPreferences("archivpn_crash", MODE_PRIVATE)
-            val lastSeen = prefs.getLong("last_ts", 0L)
-            var newest = lastSeen
-            val reasons = am.getHistoricalProcessExitReasons(packageName, 0, 10)
-            AppLog.add("Diagnostic: " + reasons.size + " raison(s) d'arret connues, lastSeen=" + lastSeen)
-            for (r in reasons) {
-                if (r.timestamp > newest) newest = r.timestamp
-                if (r.timestamp <= lastSeen) continue
-                AppLog.add("=== Arret precedent: reason=" + r.reason + " status=" + r.status + " desc=" + r.description + " ===")
-                val stream = r.traceInputStream
-                if (stream == null) {
-                    AppLog.add("(pas de trace native disponible pour cet arret)")
-                } else {
-                    try {
-                        val text = stream.bufferedReader().use { it.readText() }
-                        if (text.isBlank()) {
-                            AppLog.add("(trace native vide)")
-                        } else {
-                            text.lineSequence().take(80).forEach { AppLog.add(it) }
-                        }
-                    } catch (e: Throwable) {
-                        AppLog.add("(echec lecture trace native: " + e.javaClass.simpleName + " " + e.message + ")")
-                    }
-                }
-            }
-            if (newest > lastSeen) prefs.edit().putLong("last_ts", newest).apply()
-        } catch (e: Throwable) {
-            AppLog.add("Diagnostic crash natif: " + e.javaClass.simpleName + " " + e.message)
-        }
+        list.maxOfOrNull { it.timestamp }?.let { last.edit().putLong("last_exit_ts", it).apply() }
+    }
+
+    private fun reasonName(r: Int) = when (r) {
+        ApplicationExitInfo.REASON_CRASH_NATIVE -> "REASON_CRASH_NATIVE"
+        ApplicationExitInfo.REASON_CRASH -> "REASON_CRASH"
+        ApplicationExitInfo.REASON_ANR -> "REASON_ANR"
+        ApplicationExitInfo.REASON_SIGNALED -> "REASON_SIGNALED"
+        ApplicationExitInfo.REASON_LOW_MEMORY -> "REASON_LOW_MEMORY"
+        ApplicationExitInfo.REASON_EXIT_SELF -> "REASON_EXIT_SELF"
+        ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "REASON_PERMISSION_CHANGE"
+        ApplicationExitInfo.REASON_USER_REQUESTED -> "REASON_USER_REQUESTED"
+        ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "REASON_INITIALIZATION_FAILURE"
+        else -> "REASON_$r"
     }
 }
