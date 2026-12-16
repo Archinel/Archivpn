@@ -1,99 +1,105 @@
 package com.archivpn.app.ui
 
 import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.archivpn.app.crypto.ConfigCodec
-import com.archivpn.app.data.AppInstance
-import com.archivpn.app.data.Profile
-import com.archivpn.app.data.ProfileStore
-import com.archivpn.app.remote.RemoteApi
-import com.archivpn.app.remote.RemoteServer
-import com.archivpn.app.remote.RemoteState
-import kotlinx.coroutines.Dispatchers
+import com.archivpn.app.data.AdminAuth
+import com.archivpn.app.data.ConfigCrypto
+import com.archivpn.app.data.ConfigStore
+import com.archivpn.app.data.RemoteSync
+import com.archivpn.app.data.Secure
+import com.archivpn.app.domain.Proto
+import com.archivpn.app.domain.ServerConfig
+import com.archivpn.app.vpn.ArchiVpnService
+import com.archivpn.app.vpn.DiagLog
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
-    val profiles = MutableStateFlow(ProfileStore.all())
-    val selectedId = MutableStateFlow(ProfileStore.selectedId)
-    val remoteState = MutableStateFlow(RemoteState())
-    val msg = MutableStateFlow<String?>(null)
-    val instanceId = MutableStateFlow(AppInstance.id())
-    val adminUnlocked = MutableStateFlow(false)
-    val adminLogged = MutableStateFlow(false)
-    val servers = MutableStateFlow<List<RemoteServer>>(emptyList())
-    val exportText = MutableStateFlow("")
-    var pendingExport = ""
+    private val store = ConfigStore(app)
+    private val auth = AdminAuth(app)
+    val appInstanceId: String = Secure.appInstanceId(app)
 
-    init { sync() }
+    val servers = MutableStateFlow(store.load())
+    val selectedId = MutableStateFlow(store.selectedId() ?: servers.value.firstOrNull()?.id)
+    val query = MutableStateFlow("")
+    val filter = MutableStateFlow<Proto?>(null)
+    val shareEnabled = MutableStateFlow(false)
+    val announcement = MutableStateFlow(store.announcement())
+    val remoteUrl = MutableStateFlow(store.remoteUrl())
+    val adminOk = MutableStateFlow(false)
+    val status = MutableStateFlow("")
 
-    fun reload() { profiles.value = ProfileStore.all() }
+    val visible = combine(servers, query, filter) { l, q, f ->
+        l.filter { it.enabled && (f == null || it.proto == f) && (q.isBlank() || it.name.contains(q, true) || it.world.contains(q, true)) }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, servers.value)
 
-    fun select(id: String) { ProfileStore.selectedId = id; selectedId.value = id }
+    fun hasPin() = auth.hasPin()
+    fun adminLogin(pin: String) {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
+            try {
+                if (!auth.hasPin()) {
+                    if (pin.length >= 4) { auth.setPin(pin); adminOk.value = true } else status.value = "PIN : 4 caractères minimum"
+                } else {
+                    val ok = auth.verify(pin)
+                    adminOk.value = ok
+                    if (!ok) status.value = "PIN incorrect ou verrouillé (30 s)"
+                }
+            } catch (e: Throwable) {
+                DiagLog.add("Erreur admin : ${e::class.java.simpleName}: ${e.message}")
+                status.value = "Erreur admin : ${e.message ?: e::class.java.simpleName}"
+            }
+        }
+    }
+    fun adminLogout() { adminOk.value = false }
 
-    fun selected(): Profile? = profiles.value.firstOrNull { it.id == selectedId.value }
-        ?: profiles.value.firstOrNull()
+    fun select(id: String) { selectedId.value = id; store.setSelected(id) }
+    private fun persist(l: List<ServerConfig>) { servers.value = l; store.save(l) }
+    fun upsert(s: ServerConfig) = persist(servers.value.filterNot { it.id == s.id } + s)
+    fun delete(id: String) = persist(servers.value.filterNot { it.id == id })
+    fun setAnnouncement(s: String) { announcement.value = s; store.setAnnouncement(s) }
 
-    fun isDisabled(p: Profile) = remoteState.value.disabledProtocols.contains(p.protocol.name)
-
-    fun sync() = viewModelScope.launch(Dispatchers.IO) {
-        if (!RemoteApi.configured) return@launch
-        try { remoteState.value = RemoteApi.fetchState(); RemoteApi.syncServers(); reload() }
-        catch (e: Exception) { msg.value = "Hors-ligne : cache local utilisé" }
+    fun importConfig(ctx: Context, uri: Uri) {
+        runCatching {
+            val bytes = ctx.contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+            val list = ServerConfig.listFromJson(ConfigCrypto.decrypt(bytes, appInstanceId))
+            persist(servers.value.filterNot { o -> list.any { it.id == o.id } } + list)
+            status.value = "${list.size} configuration(s) importée(s)"
+        }.onFailure { status.value = it.message ?: "Import impossible"; DiagLog.add("Import .archivpn : ${it.message}") }
     }
 
-    fun save(p: Profile) { ProfileStore.upsertLocal(p); reload() }
-    fun delete(id: String) { ProfileStore.deleteLocal(id); reload() }
-
-    fun importText(t: String) {
-        try {
-            val list = ConfigCodec.import(t, AppInstance.id())
-            list.forEach { ProfileStore.upsertLocal(it) }; reload()
-            msg.value = "${list.size} configuration(s) importée(s)"
-        } catch (e: ConfigCodec.ConfigException) { msg.value = e.message }
+    fun exportConfig(ctx: Context, uri: Uri, ids: Set<String>, targetId: String?, lock: Boolean) {
+        runCatching {
+            val l = servers.value.filter { it.id in ids }.map { it.copy(locked = lock, target = targetId) }
+            ctx.contentResolver.openOutputStream(uri)!!.use { it.write(ConfigCrypto.encrypt(ServerConfig.listToJson(l), targetId)) }
+            status.value = "Fichier .archivpn exporté"
+        }.onFailure { status.value = it.message ?: "Export impossible" }
     }
 
-    fun unlockAdmin(pin: String): String? {
-        val err = AppInstance.verifyPin(pin)
-        if (err == null) adminUnlocked.value = true
-        return err
+    fun syncRemote(url: String) {
+        remoteUrl.value = url; store.setRemoteUrl(url)
+        viewModelScope.launch {
+            runCatching { RemoteSync.fetch(url) }
+                .onSuccess { persist(it); status.value = "${it.size} serveur(s) synchronisé(s)" }
+                .onFailure { status.value = "Sync impossible (cache local conservé) : ${it.message}" }
+        }
     }
 
-    fun createPin(pin: String) { AppInstance.setPin(pin); adminUnlocked.value = true }
-
-    fun adminLogin(email: String, pass: String) = viewModelScope.launch(Dispatchers.IO) {
-        try { RemoteApi.signIn(email, pass); adminLogged.value = true; refreshServers() }
-        catch (e: Exception) { msg.value = "Connexion admin échouée : ${e.message}" }
+    fun startVpn(ctx: Context) {
+        val i = Intent(ctx, ArchiVpnService::class.java).setAction(ArchiVpnService.ACTION_START)
+            .putExtra(ArchiVpnService.EXTRA_ID, selectedId.value)
+            .putExtra(ArchiVpnService.EXTRA_SHARE, shareEnabled.value)
+        ContextCompat.startForegroundService(ctx, i)
     }
 
-    fun refreshServers() = viewModelScope.launch(Dispatchers.IO) {
-        try { servers.value = RemoteApi.listServers() } catch (e: Exception) { msg.value = e.message }
+    fun stopVpn(ctx: Context) {
+        ctx.startService(Intent(ctx, ArchiVpnService::class.java).setAction(ArchiVpnService.ACTION_STOP))
     }
-
-    fun generate(selected: List<Profile>, target: String, locked: Boolean, days: Int = 0) {
-        exportText.value = if (selected.isEmpty()) "" else ConfigCodec.export(selected, target.ifBlank { null }, locked, days)
-    }
-
-    fun publish(p: Profile, target: String, locked: Boolean, days: Int = 0) = viewModelScope.launch(Dispatchers.IO) {
-        try {
-            val cfg = ConfigCodec.export(listOf(p), target.ifBlank { null }, locked, days)
-            RemoteApi.upsertServer(p.id, p.name, cfg, target.ifBlank { null })
-            msg.value = "Serveur publié"; refreshServers()
-        } catch (e: Exception) { msg.value = "Échec publication : ${e.message}" }
-    }
-
-    fun toggleServer(s: RemoteServer) = viewModelScope.launch(Dispatchers.IO) {
-        try { RemoteApi.setEnabled(s.id, !s.enabled); refreshServers() } catch (e: Exception) { msg.value = e.message }
-    }
-
-    fun deleteServer(s: RemoteServer) = viewModelScope.launch(Dispatchers.IO) {
-        try { RemoteApi.deleteServer(s.id); refreshServers() } catch (e: Exception) { msg.value = e.message }
-    }
-
-    fun publishState(s: RemoteState) = viewModelScope.launch(Dispatchers.IO) {
-        try { RemoteApi.publishState(s); remoteState.value = s; msg.value = "État publié" } catch (e: Exception) { msg.value = e.message }
-    }
-
-    fun regenerateId() { instanceId.value = AppInstance.regenerateId() }
 }
